@@ -18,7 +18,17 @@ const (
 	KindFailure  IncidentKind = "failure"
 	KindCoverage IncidentKind = "coverage"
 	KindInfra    IncidentKind = "infra"
+	// KindSetup is a tenant setting or probe wiring the suite expects and an
+	// operator must provide; it opens at once and, like coverage, never pages:
+	// the startup report and the digest list it.
+	KindSetup IncidentKind = "setup"
 )
+
+// pages reports the kinds that send a message when they open: a product
+// failure and the API-errors rollup. The others are the reports' business.
+func pages(kind IncidentKind) bool {
+	return kind == KindFailure || kind == KindInfra
+}
 
 type Incident struct {
 	ID           string       `json:"id"`
@@ -28,6 +38,19 @@ type Incident struct {
 	LastNotified time.Time    `json:"last_notified"`
 	Summary      string       `json:"summary"`
 	Runs         int          `json:"runs"`
+	// Verdict is the run that last judged the incident: its step, lines and
+	// ids narrate every announcement and the digest. An API error or a skip in
+	// between never replaces it, so what is reported is always a judgement.
+	Verdict e2eprobe.Result `json:"verdict,omitzero"`
+	// WaitingOn is the setup another scenario reports that the binding's last
+	// run waited on; reminders pause while it is set and a judgement clears it.
+	WaitingOn string `json:"waiting_on,omitempty"`
+	// Revision counts reclassifications, so a delivery of an earlier kind
+	// cannot stamp the current one as notified.
+	Revision int `json:"revision,omitempty"`
+	// Announced is set once an open was delivered; only an announced incident
+	// sends a recovery, whatever kind it was reclassified to in between.
+	Announced bool `json:"announced,omitempty"`
 }
 
 // recentRuns bounds the per-binding history: two days of a 10-minute cadence.
@@ -41,6 +64,7 @@ type Run struct {
 	Step       string          `json:"step,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
 	Infra      bool            `json:"infra,omitempty"`
+	Setup      bool            `json:"setup,omitempty"`
 	Duration   time.Duration   `json:"duration,omitempty"`
 	Mismatches int             `json:"mismatches,omitempty"`
 	// Attrs are the ids a failing or skipping run touched (customer, invoice,
@@ -68,7 +92,7 @@ func (st *BindingState) remember(at time.Time, r e2eprobe.Result) {
 	if len(reason) > 200 {
 		reason = reason[:200]
 	}
-	run := Run{At: at, Status: r.Status, Step: r.Step, Reason: reason, Infra: r.Infra, Duration: r.Duration, Mismatches: len(r.Mismatches)}
+	run := Run{At: at, Status: r.Status, Step: r.Step, Reason: reason, Infra: r.Infra, Setup: r.Setup, Duration: r.Duration, Mismatches: len(r.Mismatches)}
 	if r.Status != e2eprobe.StatusPass {
 		run.Attrs = clipAttrs(r.Attrs)
 	}
@@ -141,15 +165,9 @@ func (s *State) clone() State {
 // clone copies the binding so a snapshot shares no map or slice with the tracker.
 func (st *BindingState) clone() BindingState {
 	cp := *st
-	cp.Last.Mismatches = append([]string(nil), st.Last.Mismatches...)
-	if st.Last.Attrs != nil {
-		cp.Last.Attrs = make(map[string]string, len(st.Last.Attrs))
-		for k, v := range st.Last.Attrs {
-			cp.Last.Attrs[k] = v
-		}
-	}
+	cp.Last = cloneResult(st.Last)
 	if st.Incident != nil {
-		inc := *st.Incident
+		inc := st.Incident.clone()
 		cp.Incident = &inc
 	}
 	cp.Recent = make([]Run, len(st.Recent))
@@ -158,6 +176,18 @@ func (st *BindingState) clone() BindingState {
 		cp.Recent[i] = run
 	}
 	return cp
+}
+
+func (inc *Incident) clone() Incident {
+	cp := *inc
+	cp.Verdict = cloneResult(inc.Verdict)
+	return cp
+}
+
+func cloneResult(r e2eprobe.Result) e2eprobe.Result {
+	r.Mismatches = append([]string(nil), r.Mismatches...)
+	r.Attrs = maps.Clone(r.Attrs)
+	return r
 }
 
 // Store persists tracker state so a restart keeps open incidents.

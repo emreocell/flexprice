@@ -41,16 +41,22 @@ func TestTerminatePlanPricesLineItemsV2(t *testing.T) {
 	oldEnd := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 	newEnd := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
 
-	// Ended long ago (seq 5), ended recently (seq 12), still live (seq 11).
+	// Ended long ago (seq 5), ended recently (seq 12), still live (seq 11), and a fixed price ended recently (seq 13).
 	for _, p := range []struct {
-		id  string
-		seq int64
-		end *time.Time
-	}{{"old", 5, &oldEnd}, {"new", 12, &newEnd}, {"live", 11, nil}} {
+		id        string
+		seq       int64
+		end       *time.Time
+		priceType types.PriceType
+	}{
+		{"old", 5, &oldEnd, types.PRICE_TYPE_USAGE},
+		{"new", 12, &newEnd, types.PRICE_TYPE_USAGE},
+		{"live", 11, nil, types.PRICE_TYPE_USAGE},
+		{"fixed", 13, &newEnd, types.PRICE_TYPE_FIXED},
+	} {
 		exec(`INSERT INTO prices (id, tenant_id, environment_id, status, created_at, updated_at, amount, currency, type,
 		        billing_period, billing_period_count, billing_model, entity_type, entity_id, start_date, end_date, sequence)
-		      VALUES ($1, $2, $3, 'published', now(), now(), 1, 'usd', 'USAGE', 'MONTHLY', 1, 'FLAT_FEE', 'PLAN', $4, $5, $6, $7)`,
-			"price_"+p.id+runID, tenantID, envID, planID, start, p.end, p.seq)
+		      VALUES ($1, $2, $3, 'published', now(), now(), 1, 'usd', $8, 'MONTHLY', 1, 'FLAT_FEE', 'PLAN', $4, $5, $6, $7)`,
+			"price_"+p.id+runID, tenantID, envID, planID, start, p.end, p.seq, string(p.priceType))
 	}
 
 	// subA was last stamped at 10, so it already saw "old" ended; subB (at 3) saw neither.
@@ -63,7 +69,7 @@ func TestTerminatePlanPricesLineItemsV2(t *testing.T) {
 		        billing_period, synced_price_sequence)
 		      VALUES ($1, $2, $3, 'published', now(), now(), 'cust_x', $4, 'usd', $5, $5, $5, $5, 'RECURRING', 'MONTHLY', $6)`,
 			"subs_"+s.id+runID, tenantID, envID, planID, start, s.seq)
-		for _, p := range []string{"old", "new", "live"} {
+		for _, p := range []string{"old", "new", "live", "fixed"} {
 			exec(`INSERT INTO subscription_line_items (id, tenant_id, environment_id, status, created_at, updated_at,
 			        customer_id, entity_id, entity_type, price_id, quantity, currency, billing_period, start_date, subscription_id)
 			      VALUES ($1, $2, $3, 'published', now(), now(), 'cust_x', $4, 'plan', $5, 0, 'usd', 'MONTHLY', $6, $7)`,
@@ -71,20 +77,24 @@ func TestTerminatePlanPricesLineItemsV2(t *testing.T) {
 		}
 	}
 
-	// subB also bills a marked-up copy of "new" and a hand-typed override of it.
+	// subB also bills a marked-up copy of "new", a copy whose line already ends at a later subscription end,
+	// and a hand-typed override of it.
+	subEnd := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, cp := range []struct {
-		id     string
-		source any
-	}{{"copy", "price_new" + runID}, {"override", nil}} {
+		id      string
+		source  any
+		lineEnd *time.Time
+	}{{"copy", "price_new" + runID, nil}, {"boundedcopy", "price_new" + runID, &subEnd}, {"override", nil, nil}} {
 		exec(`INSERT INTO prices (id, tenant_id, environment_id, status, created_at, updated_at, amount, currency, type,
 		        billing_period, billing_period_count, billing_model, entity_type, entity_id, parent_price_id,
 		        markup_source_price_id, start_date, sequence)
 		      VALUES ($1, $2, $3, 'published', now(), now(), 1, 'usd', 'USAGE', 'MONTHLY', 1, 'FLAT_FEE', 'SUBSCRIPTION', $4, $5, $6, $7, 0)`,
 			"price_"+cp.id+runID, tenantID, envID, "subs_b"+runID, "price_new"+runID, cp.source, start)
 		exec(`INSERT INTO subscription_line_items (id, tenant_id, environment_id, status, created_at, updated_at,
-		        customer_id, entity_id, entity_type, price_id, quantity, currency, billing_period, start_date, subscription_id)
-		      VALUES ($1, $2, $3, 'published', now(), now(), 'cust_x', $4, 'plan', $5, 0, 'usd', 'MONTHLY', $6, $7)`,
-			"subsli_b"+cp.id+runID, tenantID, envID, planID, "price_"+cp.id+runID, start, "subs_b"+runID)
+		        customer_id, entity_id, entity_type, price_id, quantity, currency, billing_period, start_date, end_date,
+		        subscription_id)
+		      VALUES ($1, $2, $3, 'published', now(), now(), 'cust_x', $4, 'plan', $5, 0, 'usd', 'MONTHLY', $6, $8, $7)`,
+			"subsli_b"+cp.id+runID, tenantID, envID, planID, "price_"+cp.id+runID, start, "subs_b"+runID, cp.lineEnd)
 	}
 
 	repo := NewPlanPriceSyncRepository(client, log)
@@ -93,7 +103,7 @@ func TestTerminatePlanPricesLineItemsV2(t *testing.T) {
 		SubIDs: []string{"subs_a" + runID, "subs_b" + runID},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 4, n)
+	require.Equal(t, 5, n)
 
 	endDates := map[string]*time.Time{}
 	rows, err := db.QueryContext(ctx, `SELECT id, end_date FROM subscription_line_items WHERE environment_id = $1`, envID)
@@ -115,5 +125,8 @@ func TestTerminatePlanPricesLineItemsV2(t *testing.T) {
 	require.WithinDuration(t, newEnd, *ended("bnew"), 0)
 	require.Nil(t, ended("blive"))
 	require.WithinDuration(t, newEnd, *ended("bcopy"), 0, "a marked-up copy's line ends with its plan price")
+	require.WithinDuration(t, newEnd, *ended("bboundedcopy"), 0, "a copy's line bounded by a later sub end is shortened")
 	require.Nil(t, ended("boverride"), "a hand-typed override's line is left alone")
+	require.Nil(t, ended("afixed"), "fixed prices stay on existing subs")
+	require.Nil(t, ended("bfixed"), "fixed prices stay on existing subs")
 }

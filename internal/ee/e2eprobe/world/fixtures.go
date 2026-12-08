@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -129,6 +130,9 @@ func (f *Fixtures) setTaxRateID(id string) {
 
 func (w *World) provisionFixtures(ctx context.Context) error {
 	fx := w.Fixtures()
+	if err := w.ensureSettings(ctx); err != nil {
+		return err
+	}
 	if err := w.ensureFeatures(ctx, fx); err != nil {
 		return err
 	}
@@ -154,6 +158,74 @@ func (w *World) provisionFixtures(ctx context.Context) error {
 		fx.set(func(f *Fixtures) { f.grantID = "" })
 	}
 	return nil
+}
+
+// settingRefused is what preflight reports when the probe's key may not change settings.
+const settingRefused = "the probe's API key may not change settings (HTTP 403); change it in the console, or mint the key as a super-admin user so the probe sets it itself"
+
+// ensureSettings makes the tenant settings the suite declares hold, field by
+// field over the stored value. A refusal is recorded as a gap for preflight to
+// report; an API outage is a provisioning error.
+func (w *World) ensureSettings(ctx context.Context) error {
+	keys := make([]string, 0, len(w.suite.Tenant.Settings))
+	for key := range w.suite.Tenant.Settings {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		current, err := w.client.Tenant().GetSetting(ctx, key)
+		if err != nil && !IsNotFound(err) {
+			return fmt.Errorf("get setting %s: %w", key, err)
+		}
+		update := SettingDiff(current, w.suite.Tenant.Settings[key])
+		if len(update) == 0 {
+			w.setSettingGap(key, "")
+			continue
+		}
+		held, err := w.client.Tenant().UpdateSetting(ctx, key, update)
+		switch {
+		case err == nil:
+			w.info(ctx, "world: tenant setting set", "key", key)
+			w.setSettingGap(key, settingHeld(held, update))
+			if w.SettingGap(key) == "" {
+				w.markSettingWritten(key)
+			}
+		case e2eprobe.IsInfra(err):
+			return fmt.Errorf("update setting %s: %w", key, err)
+		case IsForbidden(err):
+			w.setSettingGap(key, settingRefused)
+		default:
+			// A refusal the API will repeat (a read-only key, a rejected value) is the operator's to resolve.
+			w.setSettingGap(key, fmt.Sprintf("the settings API refused the write (%s); change it in the console", e2eprobe.Brief(err)))
+		}
+	}
+	return nil
+}
+
+// SettingDiff is the fields of want that current does not hold.
+func SettingDiff(current, want map[string]any) map[string]any {
+	diff := map[string]any{}
+	for field, value := range want {
+		if fmt.Sprint(current[field]) != fmt.Sprint(value) {
+			diff[field] = value
+		}
+	}
+	return diff
+}
+
+// settingHeld is the gap when the write's own response does not hold the
+// fields written: the API accepted them and dropped them.
+func settingHeld(held, written map[string]any) string {
+	dropped := SettingDiff(held, written)
+	if len(dropped) == 0 {
+		return ""
+	}
+	fields := make([]string, 0, len(dropped))
+	for field := range dropped {
+		fields = append(fields, fmt.Sprintf("%s=%v", field, held[field]))
+	}
+	sort.Strings(fields)
+	return fmt.Sprintf("the write was accepted but the API still holds %s; change it in the console", strings.Join(fields, ", "))
 }
 
 func (w *World) ensureFeatures(ctx context.Context, fx *Fixtures) error {

@@ -6,6 +6,7 @@ package probetest
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -100,6 +101,19 @@ func Conflict() error {
 	return &sdkerrors.ErrorResponse{HTTPStatusCode: &status, Code: &code}
 }
 
+// Forbidden is the 403 the settings API answers a key that is not a super admin's.
+func Forbidden() error {
+	status := int64(http.StatusForbidden)
+	code := types.ErrorCodePermissionDenied
+	return &sdkerrors.ErrorResponse{HTTPStatusCode: &status, Code: &code}
+}
+
+// Invalid is the 400 the API answers a write it refuses, with its message.
+func Invalid(message string) error {
+	status := int64(http.StatusBadRequest)
+	return &sdkerrors.ErrorResponse{HTTPStatusCode: &status, Message: &message}
+}
+
 // ServerError is a 5xx APIError, the shape infrastructure failures take.
 func ServerError(status int) error {
 	return sdkerrors.NewAPIError("server error", status, "", nil)
@@ -116,6 +130,12 @@ func addDecimal(a, b string) string {
 }
 
 // ── Customers ─────────────────────────────────────────────────────────
+
+// TenantID and EnvironmentID are what every fake customer answers from.
+const (
+	TenantID      = "tnt_test"
+	EnvironmentID = "env_test"
+)
 
 type Customers struct {
 	client *Client
@@ -138,7 +158,7 @@ type Customers struct {
 func (f *Customers) Add(ext, id string, metadata map[string]string, createdAt time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Items[ext] = types.CustomerResponse{ID: Ptr(id), ExternalID: Ptr(ext), Name: Ptr(ext), Metadata: metadata, CreatedAt: ptrTime(createdAt)}
+	f.Items[ext] = types.CustomerResponse{ID: Ptr(id), ExternalID: Ptr(ext), Name: Ptr(ext), Metadata: metadata, CreatedAt: ptrTime(createdAt), TenantID: Ptr(TenantID), EnvironmentID: Ptr(EnvironmentID)}
 }
 
 // Internal returns the internal id of a stored customer, or "".
@@ -162,7 +182,7 @@ func (f *Customers) Create(_ context.Context, req types.CreateCustomerRequest) (
 	}
 	f.nextID++
 	id := fmt.Sprintf("cust_%d", f.nextID)
-	cust := types.CustomerResponse{ID: Ptr(id), ExternalID: Ptr(req.ExternalID), Name: Ptr(req.Name), Metadata: req.Metadata, CreatedAt: ptrTime(f.client.now())}
+	cust := types.CustomerResponse{ID: Ptr(id), ExternalID: Ptr(req.ExternalID), Name: Ptr(req.Name), Metadata: req.Metadata, CreatedAt: ptrTime(f.client.now()), TenantID: Ptr(TenantID), EnvironmentID: Ptr(EnvironmentID)}
 	f.Items[req.ExternalID] = cust
 	f.Created = append(f.Created, req)
 	return &dtos.CreateCustomerResponse{CustomerResponse: &cust}, nil
@@ -565,7 +585,7 @@ func (f *Subscriptions) Query(_ context.Context, filter types.SubscriptionFilter
 	return &dtos.QuerySubscriptionResponse{ListSubscriptionsResponse: &types.ListSubscriptionsResponse{Items: matched}}, nil
 }
 
-func (f *Subscriptions) ActivateSubscription(_ context.Context, id string, _ types.ActivateDraftSubscriptionRequest) (*dtos.ActivateSubscriptionResponse, error) {
+func (f *Subscriptions) ActivateSubscription(_ context.Context, id string, req types.ActivateDraftSubscriptionRequest) (*dtos.ActivateSubscriptionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.ActivateErr != nil {
@@ -577,9 +597,11 @@ func (f *Subscriptions) ActivateSubscription(_ context.Context, id string, _ typ
 	}
 	status := types.SubscriptionStatusActive
 	sub.SubscriptionStatus = &status
+	// Activation restarts the subscription at the requested date, as the server does.
+	sub.StartDate = ptrTime(req.StartDate)
 	f.Items[id] = sub
 	f.Activated = append(f.Activated, id)
-	return &dtos.ActivateSubscriptionResponse{}, nil
+	return &dtos.ActivateSubscriptionResponse{SubscriptionResponse: &sub}, nil
 }
 
 func (f *Subscriptions) GetEntitlements(_ context.Context, id string, _ []string) (*dtos.GetSubscriptionEntitlementsResponse, error) {
@@ -1272,8 +1294,23 @@ type Tenant struct {
 
 	Connections    []e2eprobe.Connection
 	Settings       map[string]map[string]any
+	Updates        []SettingUpdate
 	ConnectionsErr error
 	SettingsErr    error
+	UpdateErr      error
+	// StaleReads makes that many reads after a write answer with the value
+	// before it, as a replica trailing the writer or a pod's cache does.
+	StaleReads int
+	// IgnoredFields are fields a write does not apply, as a server that
+	// silently drops them would.
+	IgnoredFields map[string]bool
+	before        map[string]map[string]any
+}
+
+// SettingUpdate is one setting write the fake received.
+type SettingUpdate struct {
+	Key   string
+	Value map[string]any
 }
 
 func (f *Tenant) ListConnections(_ context.Context) ([]e2eprobe.Connection, error) {
@@ -1291,11 +1328,46 @@ func (f *Tenant) GetSetting(_ context.Context, key string) (map[string]any, erro
 	if f.SettingsErr != nil {
 		return nil, f.SettingsErr
 	}
+	if old, written := f.before[key]; written && f.StaleReads > 0 {
+		f.StaleReads--
+		if old == nil {
+			return nil, NotFound()
+		}
+		return old, nil
+	}
 	v, ok := f.Settings[key]
 	if !ok {
 		return nil, NotFound()
 	}
 	return v, nil
+}
+
+// UpdateSetting merges value over the stored setting, creating the key, and
+// returns what is held afterwards, as the server does.
+func (f *Tenant) UpdateSetting(_ context.Context, key string, value map[string]any) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.UpdateErr != nil {
+		return nil, f.UpdateErr
+	}
+	if f.before == nil {
+		f.before = map[string]map[string]any{}
+	}
+	f.before[key] = nil
+	stored := f.Settings[key]
+	if stored != nil {
+		f.before[key] = maps.Clone(stored)
+	} else {
+		stored = map[string]any{}
+	}
+	for k, v := range value {
+		if !f.IgnoredFields[k] {
+			stored[k] = v
+		}
+	}
+	f.Settings[key] = stored
+	f.Updates = append(f.Updates, SettingUpdate{Key: key, Value: value})
+	return maps.Clone(stored), nil
 }
 
 // ── Raw ───────────────────────────────────────────────────────────────

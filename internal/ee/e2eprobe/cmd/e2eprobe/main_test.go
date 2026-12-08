@@ -181,6 +181,8 @@ func TestResolveBinding_NeedsAPersonaOnlyWhenAmbiguous(t *testing.T) {
 func TestRunOnce_RunsOneBindingAgainstTheFake(t *testing.T) {
 	cat := newCatalog()
 	fc := probetest.New()
+	// The fake's subscriptions start an hour ago, so the first tick is theirs to own.
+	fc.Clock = func() time.Time { return time.Now().Add(-time.Hour) }
 	rt, err := newRuntime(cat, &e2eprobe.Config{}, suite.Default(), fc, logger.Noop(), "run-test", runtimeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -378,5 +380,68 @@ func TestFetchBundle_WritesTheProbesBundle(t *testing.T) {
 	}
 	if err := fetchBundle(context.Background(), srv.URL+"/nope", &out); err == nil {
 		t.Fatal("a non-200 answer must be an error, not a bundle")
+	}
+}
+
+func TestNewClient_ToleratesAReplicaTrailingTheProbesOwnWrite(t *testing.T) {
+	var reads int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/customers":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"cust_1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/customers/cust_1":
+			if atomic.AddInt32(&reads, 1) == 1 {
+				http.Error(w, `{"message":"customer not found","http_status_code":404}`, http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"cust_1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := &e2eprobe.Config{APIHost: srv.URL, APIKey: "key"}
+	client, facts := newClient(context.Background(), cfg, logger.Noop())
+	var out map[string]any
+	if err := client.Raw().Do(context.Background(), http.MethodPost, "/customers", map[string]any{"external_id": "x"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Raw().Do(context.Background(), http.MethodGet, "/customers/cust_1", nil, &out); err != nil {
+		t.Fatalf("a read right after the probe's write is retried while the replica catches up: %v", err)
+	}
+	if got := facts(); got["reads retried after a write"] != "1" {
+		t.Fatalf("the digest learns what the guard did: %v", got)
+	}
+}
+
+func TestProbeIdentity_RegionThenHostAndTheAPIsTenantOverTheConfiguredOne(t *testing.T) {
+	cat := newCatalog()
+	cfg := &e2eprobe.Config{APIHost: "https://api-dev.cloud.flexprice.io/v1", TenantID: "aws-prod-aps1", EnvironmentID: "env_stale"}
+	rt, err := newRuntime(cat, cfg, suite.Default(), probetest.New(), logger.Noop(), "run-test", runtimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := probeIdentity(cfg, rt.world)
+	if got := identity(); got.Where() != "api-dev.cloud.flexprice.io" || got.TenantID != "aws-prod-aps1" || got.EnvironmentID != "env_stale" {
+		t.Fatalf("before provisioning the configured ids are all that is known, got %+v", got)
+	}
+	if err := rt.world.Provision(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := identity(); got.TenantID != probetest.TenantID || got.EnvironmentID != probetest.EnvironmentID {
+		t.Fatalf("the tenant and environment the API answers with win over configured ones, which go stale, got %+v", got)
+	}
+	cfg.Region = "staging-mumbai"
+	if got := identity(); got.Where() != "staging-mumbai" {
+		t.Fatalf("the configured region names the place, got %+v", got)
+	}
+}
+
+func TestPrintResult_NamesSetupNeeds(t *testing.T) {
+	var out bytes.Buffer
+	printResult(&out, suite.Binding{Scenario: "preflight"}, e2eprobe.SetupNeeded("preflight", []string{"setting x is false; enable it"}, nil))
+	if !strings.HasPrefix(out.String(), "preflight: SETUP NEEDED at preflight") || !strings.Contains(out.String(), "  - setting x is false; enable it") {
+		t.Fatalf("output = %q", out.String())
 	}
 }
